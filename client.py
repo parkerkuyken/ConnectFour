@@ -8,9 +8,15 @@
 # The main thread reads from the server and prints the board. A second
 # thread reads what the user types and sends it. The client never changes
 # the board itself, it just shows whatever the server sends.
+#
+# Typing q sends DISCONNECT, which forfeits the game. Ctrl+C (or closing
+# the window) drops the connection instead, and the server holds your seat
+# for 60 seconds. Run the client again with the same -n name to rejoin.
 
 import argparse
+import os
 import socket
+import struct
 import sys
 import threading
 
@@ -62,6 +68,9 @@ def connect(ip, port):
     except OSError as e:
         print(f"[ERROR] Couldn't connect to {ip}:{port} ({e})")
         sys.exit(1)
+    # every message is tiny and the game is turn based, so send each one
+    # right away instead of letting Nagle's algorithm hold it back
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     # short timeout so recv() wakes up now and then and Ctrl+C works
     sock.settimeout(0.5)
     return sock
@@ -169,6 +178,10 @@ class Client:
                 self.on_error(payload)
             elif msg_type == "GAME_OVER":
                 self.on_game_over(payload)
+            elif msg_type == "PLAYER_DISCONNECTED":
+                self.on_player_disconnected(payload)
+            elif msg_type == "STATE_RESUME":
+                self.on_state_resume(payload)
             else:
                 print(f"[warning] unknown message type {msg_type}")
 
@@ -204,13 +217,61 @@ class Client:
         code = payload.get("code", "ERROR")
         print(f"[server] {code}: {payload.get('message', '')}")
         # name got rejected before we were registered, so ask again
-        if code in ("NAME_TAKEN", "INVALID_FIELD"):
+        if code in ("NAME_TAKEN", "INVALID_FIELD", "SEAT_RESERVED"):
             with self.lock:
                 bad_name = not self.registered
                 if bad_name:
                     self.picking_name = True
-            if bad_name:
+            if bad_name and code == "SEAT_RESERVED":
+                print("Type a name to try again later, or q to quit: ",
+                      end="", flush=True)
+            elif bad_name:
                 print("Choose a different name: ", end="", flush=True)
+
+    def on_player_disconnected(self, payload):
+        print(f"\n*** {payload['alias']} lost their connection. Game "
+              f"paused, holding their spot for "
+              f"{payload['grace_seconds']} seconds... ***")
+
+    def on_state_resume(self, payload):
+        with self.lock:
+            self.registered = True
+        self.role = payload["your_role"]
+        self.opponent = payload["opponent"]
+        self.round = payload["round"]
+        who = ("You" if payload["rejoined"] == self.alias
+               else payload["rejoined"])
+        print("\n" + "=" * 40)
+        print(f"  GAME RESUMED: {who} rejoined (round {self.round}, "
+              f"move {payload['move_number']})")
+        print(f"  You are {self.role} ({payload['your_disc']}) vs "
+              f"{self.opponent}")
+        print("=" * 40)
+        print(draw_board(payload["board"]))
+        self.show_scores(payload["scores"])
+        if payload["waiting_on"]:
+            names = ", ".join(payload["waiting_on"])
+            print(f"Still waiting for {names} to reconnect...")
+        else:
+            self.show_turn(payload["turn"])
+
+    def drop(self):
+        """Ctrl+C: cut the connection without saying DISCONNECT.
+
+        SO_LINGER with a 0 timeout makes close() send a TCP reset, the same
+        thing the server sees if the client crashes, so the server holds
+        the seat instead of counting it as a forfeit.
+        """
+        with self.lock:
+            self.quitting = True
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                 struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+        safe_close(self.sock)
+        print("\nConnection dropped. Run the client again with the same "
+              "name within 60 seconds to rejoin.")
 
     def on_game_over(self, payload):
         print("\n" + draw_board(payload["final_board"]))
@@ -272,15 +333,17 @@ def main():
             print("\nThe server closed the connection.")
             code = 1
     except KeyboardInterrupt:
-        client.quit()
+        client.drop()
     except OSError as e:
         if not client.quitting:
             print(f"\n[ERROR] Lost connection to the server ({e})")
             code = 1
     finally:
         safe_close(sock)
-    print("Goodbye!")
-    sys.exit(code)
+    print("Goodbye!", flush=True)
+    # the keyboard thread can still be stuck in input(), and a normal exit
+    # would wait on it, so leave right away
+    os._exit(code)
 
 
 if __name__ == "__main__":

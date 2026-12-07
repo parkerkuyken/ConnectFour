@@ -1,4 +1,4 @@
- # server.py
+# server.py
 # Connect Four server for CS 457.
 #
 #   python3 server.py -h
@@ -9,12 +9,20 @@
 # concurrency_design.md). States and transition numbers (T1-T16) come
 # from fsm_specification.md and get printed in the log so I can follow
 # what the server is doing.
+#
+# Sprint 5: if a player's connection drops mid-game (EOF, reset, broken
+# pipe) the server doesn't forfeit right away. It marks that seat
+# TEMPORARILY_DISCONNECTED, pauses the game and holds the board, scores
+# and turn for GRACE_SECONDS. If the player connects again with the same
+# alias in time, both players get STATE_RESUME and the game picks up where
+# it left off. Typing q (DISCONNECT) still counts as quitting.
 
 import argparse
 import logging
 import socket
 import sys
 import threading
+import time
 
 from protocol import (COLS, DISCS, EMPTY, ROWS, SERVER_ID, LineReader,
                       decode_frame, is_valid_alias, make_msg, port_number,
@@ -23,6 +31,7 @@ from protocol import (COLS, DISCS, EMPTY, ROWS, SERVER_ID, LineReader,
 HOST = "0.0.0.0"
 MAX_PLAYERS = 2
 SEND_TIMEOUT = 5.0  # give up on a client that stops reading
+GRACE_SECONDS = 60  # how long a dropped player's seat is held
 
 # GAME_START, EVALUATE_MOVE, GAME_OVER and CLEANUP all happen inside one
 # lock hold, so the only states another thread can ever see are these two
@@ -88,11 +97,19 @@ def lobby_wait(text):
     return make_msg("LOBBY_WAIT", SERVER_ID, {"message": text})
 
 
+def player_disconnected(role, alias, seconds):
+    return make_msg("PLAYER_DISCONNECTED", SERVER_ID, {
+        "role": role,
+        "alias": alias,
+        "grace_seconds": seconds,
+    })
+
+
 class GameState:
     """Everything the handler threads share.
 
-    board, turn, status, players, move_number, scores and clients are only
-    touched while holding self.lock. The public methods take the lock;
+    board, turn, status, players, away, move_number, scores and clients are
+    only touched while holding self.lock. The public methods take the lock;
     the ones starting with _ expect it to already be held. It's a plain
     Lock on purpose, so if I ever nest it by mistake it hangs right away
     instead of hiding the bug.
@@ -102,6 +119,9 @@ class GameState:
         self.lock = threading.Lock()
         self.clients = set()   # every connected handler
         self.players = {}      # "PLAYER_1"/"PLAYER_2" -> handler
+        # seats of players who dropped mid-game and might come back:
+        # role -> {"alias", "token", "timer", "since"}
+        self.away = {}
         self.status = WAITING_FOR_PLAYERS
         self.scores = {"PLAYER_1": 0, "PLAYER_2": 0}
         self.round = 0
@@ -119,6 +139,21 @@ class GameState:
     def register(self, handler, alias):
         """CONNECT with a valid alias (T3, T4, T6, T7)."""
         with self.lock:
+            # a player coming back to a paused game
+            for role, seat in self.away.items():
+                if seat["alias"] == alias:
+                    self._reattach(handler, role)
+                    return
+            # a game is paused for someone else, so don't let a new player
+            # take their seat
+            if self.away:
+                waiting = ", ".join(s["alias"] for s in self.away.values())
+                log.info("T4  %s tried to join while waiting on %s",
+                         handler.addr, waiting)
+                self._send(handler, error(
+                    "SEAT_RESERVED",
+                    f"Game paused, waiting for {waiting} to reconnect"))
+                return
             if any(p.alias == alias for p in self.players.values()):
                 log.info("T4  %s tried taken name '%s'",
                          handler.addr, alias)
@@ -167,17 +202,21 @@ class GameState:
                     self._requeue_survivor()
                 return
 
-            # leaving mid-game is a forfeit
+            if reason == "OPPONENT_CONNECTION_LOST":
+                # connection dropped without a DISCONNECT, so it might
+                # come back: hold the seat instead of forfeiting
+                self._hold_seat(role, handler.alias)
+                return
+
+            # typed q mid-game, which is a forfeit
             winner = other(role)
-            log.info("T10 %s -> GAME_OVER, %s left (%s)",
-                     PLAYER_TURN, handler.alias, reason)
-            self.scores[winner] += 1
-            self._send(self.players[winner], game_over(
-                "FORFEIT", winner, reason, self._board_rows(), [],
-                self.scores))
-            log.info("T14 GAME_OVER -> CLEANUP")
-            self.status = WAITING_FOR_PLAYERS
-            self._requeue_survivor()
+            log.info("T10 %s -> GAME_OVER, %s quit", PLAYER_TURN,
+                     handler.alias)
+            if winner in self.players:
+                self._forfeit_to(winner, reason)
+            else:
+                # the other player is gone too, nobody left to win
+                self._clear_game("both players gone")
 
     def send_error(self, handler, code, text):
         # still takes the lock so this can't get mixed into a broadcast
@@ -229,6 +268,10 @@ class GameState:
         """
         if self.status != PLAYER_TURN or role is None:
             return "NOT_IN_GAME", "No game is in progress"
+        if self.away:
+            waiting = ", ".join(s["alias"] for s in self.away.values())
+            return ("OPPONENT_AWAY",
+                    f"Game paused until {waiting} reconnects")
         if role != self.turn:
             return "OUT_OF_TURN", f"It is {self.turn}'s turn"
         if type(col) is not int:  # catches True/False too
@@ -281,6 +324,87 @@ class GameState:
         if not any(p.dead for p in self.players.values()):
             log.info("T6  %s -> GAME_START (rematch)", WAITING_FOR_PLAYERS)
             self._start_game()
+
+    def _hold_seat(self, role, alias):
+        """Pause the game and keep this seat for GRACE_SECONDS (T17)."""
+        token = object()  # so a stale timer can't expire a newer hold
+        timer = threading.Timer(GRACE_SECONDS, self._expire, (role, token))
+        timer.daemon = True
+        self.away[role] = {"alias": alias, "token": token, "timer": timer,
+                           "since": time.time()}
+        timer.start()
+        log.info("T17 %s (%s) TEMPORARILY_DISCONNECTED, game paused. "
+                 "Holding board, scores %s and turn %s for %ds",
+                 alias, role, self.scores, self.turn, GRACE_SECONDS)
+        self._broadcast(player_disconnected(role, alias, GRACE_SECONDS))
+
+    def _reattach(self, handler, role):
+        """Put a returning player back in their seat (T18)."""
+        seat = self.away.pop(role)
+        seat["timer"].cancel()
+        handler.alias = seat["alias"]
+        handler.role = role
+        self.players[role] = handler
+        gone = time.time() - seat["since"]
+        log.info("T18 %s reconnected as %s after %.1fs, sending "
+                 "STATE_RESUME (move %d, turn %s, scores %s)",
+                 handler.alias, role, gone, self.move_number, self.turn,
+                 self.scores)
+        waiting = [s["alias"] for s in self.away.values()]
+        for me in list(self.players.values()):
+            self._send(me, make_msg("STATE_RESUME", SERVER_ID, {
+                "your_role": me.role,
+                "your_disc": DISCS[me.role],
+                "opponent": self._alias_of(other(me.role)),
+                "board": self._board_rows(),
+                "turn": self.turn,
+                "move_number": self.move_number,
+                "scores": dict(self.scores),
+                "round": self.round,
+                "rejoined": handler.alias,
+                "waiting_on": waiting,
+            }))
+
+    def _expire(self, role, token):
+        """Runs on the timer thread when a grace period ends."""
+        with self.lock:
+            seat = self.away.get(role)
+            if seat is None or seat["token"] is not token:
+                return  # they came back, or this hold was replaced
+            del self.away[role]
+            log.info("T19 %s didn't reconnect within %ds", seat["alias"],
+                     GRACE_SECONDS)
+            winner = other(role)
+            if winner in self.players:
+                self._forfeit_to(winner, "OPPONENT_CONNECTION_LOST")
+            elif winner not in self.away:
+                self._clear_game("nobody reconnected")
+            # else the other player is still away and has their own timer
+
+    def _forfeit_to(self, winner, reason):
+        self.scores[winner] += 1
+        self._send(self.players[winner], game_over(
+            "FORFEIT", winner, reason, self._board_rows(), [],
+            self.scores))
+        log.info("T14 GAME_OVER -> CLEANUP")
+        self.status = WAITING_FOR_PLAYERS
+        self._requeue_survivor()
+
+    def _clear_game(self, why):
+        for seat in self.away.values():
+            seat["timer"].cancel()
+        self.away = {}
+        self.players = {}
+        self.scores = {"PLAYER_1": 0, "PLAYER_2": 0}
+        self.status = WAITING_FOR_PLAYERS
+        self._reset_board()
+        log.info("T15 CLEANUP -> %s, game cleared (%s)",
+                 WAITING_FOR_PLAYERS, why)
+
+    def _alias_of(self, role):
+        if role in self.players:
+            return self.players[role].alias
+        return self.away[role]["alias"]
 
     def _requeue_survivor(self):
         # whoever is left waited the longest, so they're PLAYER_1 next time
@@ -354,9 +478,11 @@ class ClientHandler(threading.Thread):
                     reason = "OPPONENT_QUIT"
                     break
             else:
-                log.info("EOF from %s", self.who)
+                log.info("EOF from %s (closed without DISCONNECT)",
+                         self.who)
         except OSError as e:  # reset, broken pipe, aborted, etc.
-            log.warning("Lost connection to %s: %s", self.who, e)
+            log.warning("Lost connection to %s: %s: %s", self.who,
+                        type(e).__name__, e)
         finally:
             self.state.remove_player(self, reason)
             safe_close(self.sock)
@@ -455,6 +581,8 @@ def main():
                 continue
             count += 1
             sock.settimeout(SEND_TIMEOUT)
+            # send each message right away instead of batching small ones
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             handler = ClientHandler(state, sock, addr, count)
             if not state.add_client(handler):
                 log.info("Refused %s, already have 2 players", handler.addr)

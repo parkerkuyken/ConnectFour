@@ -4,8 +4,6 @@
 **Repo:** https://github.com/parkerkuyken/ConnectFour
 **Video:** [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4) <!-- or paste a YouTube/Drive link here if the file is too big for GitHub -->
 
-<!-- Replace every PASTE with your own output or screenshot, then delete these comments. -->
-
 ---
 
 # Part A: Impairment and Stateful Reconnection Testing
@@ -17,9 +15,9 @@ I applied the impairment to the link between pk-R1 Gi0/3 and pk-Server eth0. All
 | Setting | Value |
 |---|---|
 | Link | pk-R1 Gi0/3 <-> pk-Server eth0 (Subnet C) |
-| Latency | PASTE ms (100-250) |
+| Latency | 150 ms |
 | Jitter | 20 ms |
-| Packet loss | PASTE % (5-10) |
+| Packet loss | 8 % |
 
 ![CML link condition](screenshots/sprint_5_link_condition.png)
 
@@ -29,28 +27,32 @@ The capture is in [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.p
 
 | What I filtered | Packets found |
 |---|---|
-| `tcp.analysis.retransmission` | PASTE |
-| `tcp.analysis.duplicate_ack` | PASTE |
-| `tcp.analysis.out_of_order` | PASTE |
-| `tcp.analysis.ack_rtt > 0.1` | PASTE |
+| `tcp.analysis.retransmission` | 6 (frames 94, 117, 118, 144, 146, 154) |
+| `tcp.analysis.duplicate_ack` | 1 (frame 147) |
+| `tcp.analysis.out_of_order` | 0 |
+| `tcp.analysis.ack_rtt > 0.1` | 55 of 55 game ACKs |
+
+The capture has 206 frames, and 103 of them are game traffic on port 8080. The rest are CDP from R1 and DHCP traffic from the server node. The figures below come from my capture, laid out with `tshark` (Wireshark's command-line version) with the TCP analysis columns lined up next to the game message in each segment. The `.pcap` opens in Wireshark with the same filters.
 
 ### TCP retransmissions
 
 ![TCP retransmissions](screenshots/sprint_5_retransmissions.png)
 
-When CML drops a segment, the sender never gets an ACK for it. After the retransmission timeout runs out, TCP sends the same bytes again, and Wireshark marks that copy as a retransmission because its sequence number was already sent. To the game, this just looks like a slow move. TCP delivers the bytes eventually, in order, so `LineReader` still gets complete messages and nothing gets corrupted.
+When CML drops a segment, the sender never gets an ACK for it. After the retransmission timeout runs out, TCP sends the same bytes again, and Wireshark marks that copy as a retransmission because its sequence number was already sent. In frames 115-119, the server's `ERROR OUT_OF_TURN` to Client 2 (Seq 641, 132 bytes) went out three times, about 760 ms apart, before Client 2's ACK for byte 773 finally got back. That ACK's D-SACK block shows Client 2 had received at least one extra copy. To the game, this just looks like a slow move. TCP delivers the bytes eventually, in order, so `LineReader` still gets complete messages and nothing gets corrupted.
 
 ### Duplicate ACKs and out-of-order segments
 
 ![Duplicate ACKs](screenshots/sprint_5_dup_acks.png)
 
-When a segment is lost but a later one gets through, the receiver has a gap in the sequence numbers. It keeps ACKing the last byte it got in order, so the same ACK number shows up more than once, and those are the duplicate ACKs. The 20 ms jitter can also make segments arrive in the wrong order, which Wireshark marks as out-of-order. Turning on `TCP_NODELAY` sends every game message as its own segment, so there's more than one segment in flight and these patterns actually show up.
+A duplicate ACK is the receiver repeating an ACK number it already sent. In frame 142, Client 1 sent `MOVE col=3` (Seq 345). The server's reply was delayed, so Client 1's TCP resent the move in frame 144. Frame 145, the server's `STATE_UPDATE`, already acknowledged those bytes (Ack 432). When the extra copy from 144 arrived, the server ACKed 432 again in frame 147. Wireshark marks that as `Dup ACK 145#1`, and its SACK block (345-432) points at the duplicate data. TCP throws the extra copy away, so the move only counted once on the server.
+
+The capture has no out-of-order segments. The game is turn-based, so usually only one message is in flight per connection, and the 20 ms of jitter didn't get two segments to swap places. That's also why there's only one duplicate ACK. Duplicate ACKs need several segments in flight with a gap between them, and that rarely happens with one move at a time.
 
 ### Delay and timeouts
 
 ![RTT and delay](screenshots/sprint_5_rtt_delay.png)
 
-With the delay added, the time between a `MOVE` going out and the server's `STATE_UPDATE` coming back is around PASTE ms, versus a few ms on the clean network in Sprint 4. Retransmitted segments add even more on top of that, because TCP waits for its retransmission timeout first. Nothing in the game times out, because the client doesn't wait on a reply with a deadline. It just shows the update whenever it arrives.
+With the delay added, the time between a `MOVE` going out and the server's `STATE_UPDATE` coming back is around 160 ms (frames 100 → 102: 165 ms; 105 → 106: 158 ms), versus a few ms on the clean network in Sprint 4. Across all 55 game ACKs, Wireshark's `ack_rtt` was at least 136 ms, with a median of 158 ms, a mean of 233 ms and a maximum of 1692 ms. The 1692 ms one is frame 119, which waited through two retransmissions. Retransmitted segments add even more on top of that, because TCP waits for its retransmission timeout first. Nothing in the game times out, because the client doesn't wait on a reply with a deadline. It just shows the update whenever it arrives.
 
 ## A3. Stateful disconnect and reconnect
 
@@ -80,29 +82,213 @@ There are three new FSM transitions: T17 (`PLAYER_TURN` → paused when a player
 
 ### Server console
 
-<!-- Paste the server output from Ctrl+C on Client 1 through the rejoin. -->
-
 ```text
-PASTE server output
+pk-Server:~/ConnectFour$ python3 server.py -p 8080
+19:41:13 [MainThread] T1  [*] -> INIT
+19:41:13 [MainThread] T2  INIT -> WAITING_FOR_PLAYERS, listening on 0.0.0.0:8080
+19:43:54 [Handler-1 ] Connection from 192.168.10.2:53798
+19:43:54 [Handler-1 ] RECV 192.168.10.2:53798 CONNECT 
+19:43:54 [Handler-1 ] Registered PowderDay as PLAYER_1 (R)
+19:43:54 [Handler-1 ] T3  WAITING_FOR_PLAYERS, 1 player waiting
+19:46:14 [Handler-2 ] Connection from 192.168.11.2:42596
+19:46:14 [Handler-2 ] RECV 192.168.11.2:42596 CONNECT 
+19:46:14 [Handler-2 ] Registered BassDrop as PLAYER_2 (Y)
+19:46:14 [Handler-2 ] T6  WAITING_FOR_PLAYERS -> GAME_START
+19:46:14 [Handler-2 ] T7  GAME_START -> PLAYER_TURN, round 1: PowderDay vs BassDrop
+19:46:27 [Handler-1 ] RECV PowderDay        MOVE {'col': 1}
+19:46:27 [Handler-1 ] T9  PowderDay (PLAYER_1) col 1 -> row 5, move 1
+19:46:27 [Handler-1 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_2's turn
+19:46:30 [Handler-2 ] RECV BassDrop         MOVE {'col': 2}
+19:46:30 [Handler-2 ] T9  BassDrop (PLAYER_2) col 2 -> row 5, move 2
+19:46:30 [Handler-2 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_1's turn
+19:46:41 [Handler-2 ] RECV BassDrop         MOVE {'col': 2}
+19:46:41 [Handler-2 ] T8  rejected BassDrop's move: OUT_OF_TURN
+19:46:47 [Handler-1 ] RECV PowderDay        MOVE {'col': 3}
+19:46:47 [Handler-1 ] T9  PowderDay (PLAYER_1) col 3 -> row 5, move 3
+19:46:47 [Handler-1 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_2's turn
+19:46:51 [Handler-2 ] RECV BassDrop         MOVE {'col': 1}
+19:46:51 [Handler-2 ] T9  BassDrop (PLAYER_2) col 1 -> row 4, move 4
+19:46:51 [Handler-2 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_1's turn
+19:46:56 [Handler-1 ] RECV PowderDay        MOVE {'col': 3}
+19:46:56 [Handler-1 ] T9  PowderDay (PLAYER_1) col 3 -> row 4, move 5
+19:46:56 [Handler-1 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_2's turn
+19:46:58 [Handler-2 ] RECV BassDrop         MOVE {'col': 1}
+19:46:58 [Handler-2 ] T9  BassDrop (PLAYER_2) col 1 -> row 3, move 6
+19:46:58 [Handler-2 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_1's turn
+19:47:00 [Handler-1 ] RECV PowderDay        MOVE {'col': 3}
+19:47:00 [Handler-1 ] T9  PowderDay (PLAYER_1) col 3 -> row 3, move 7
+19:47:00 [Handler-1 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_2's turn
+19:47:03 [Handler-2 ] RECV BassDrop         MOVE {'col': 2}
+19:47:03 [Handler-2 ] T9  BassDrop (PLAYER_2) col 2 -> row 4, move 8
+19:47:03 [Handler-2 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_1's turn
+19:47:05 [Handler-1 ] RECV PowderDay        MOVE {'col': 3}
+19:47:05 [Handler-1 ] T9  PowderDay (PLAYER_1) col 3 -> row 2, move 9
+19:47:05 [Handler-1 ] T12 EVALUATE_MOVE -> GAME_OVER, PLAYER_1 wins
+19:47:05 [Handler-1 ] T14 GAME_OVER -> CLEANUP, scores {'PLAYER_1': 1, 'PLAYER_2': 0}
+19:47:05 [Handler-1 ] T15 CLEANUP -> WAITING_FOR_PLAYERS
+19:47:05 [Handler-1 ] T6  WAITING_FOR_PLAYERS -> GAME_START (rematch)
+19:47:05 [Handler-1 ] T7  GAME_START -> PLAYER_TURN, round 2: PowderDay vs BassDrop
+19:47:18 [Handler-1 ] Lost connection to PowderDay: ConnectionResetError: [Errno 104] Connection reset by peer
+19:47:18 [Handler-1 ] T17 PowderDay (PLAYER_1) TEMPORARILY_DISCONNECTED, game paused. Holding board, scores {'PLAYER_1': 1, 'PLAYER_2': 0} and turn PLAYER_1 for 60s
+19:47:18 [Handler-1 ] Closed connection to PowderDay
+19:47:28 [Handler-3 ] Connection from 192.168.10.2:34706
+19:47:28 [Handler-3 ] RECV 192.168.10.2:34706 CONNECT 
+19:47:28 [Handler-3 ] T18 PowderDay reconnected as PLAYER_1 after 10.1s, sending STATE_RESUME (move 0, turn PLAYER_1, scores {'PLAYER_1': 1, 'PLAYER_2': 0})
+19:47:42 [Handler-3 ] RECV PowderDay        MOVE {'col': 3}
+19:47:42 [Handler-3 ] T9  PowderDay (PLAYER_1) col 3 -> row 5, move 1
+19:47:42 [Handler-3 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_2's turn
+19:47:50 [Handler-2 ] RECV BassDrop         MOVE {'col': 4}
+19:47:50 [Handler-2 ] T9  BassDrop (PLAYER_2) col 4 -> row 5, move 2
+19:47:50 [Handler-2 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_1's turn
+19:47:52 [Handler-3 ] RECV PowderDay        MOVE {'col': 3}
+19:47:52 [Handler-3 ] T9  PowderDay (PLAYER_1) col 3 -> row 4, move 3
+19:47:52 [Handler-3 ] T11 EVALUATE_MOVE -> PLAYER_TURN, PLAYER_2's turn
 ```
 
 ### Client 1 (dropped and rejoined)
 
 ```text
-PASTE client 1 output
+pk-Client1:~/ConnectFour$ python3 client.py -i server.kuykendall.edu -p 8080 -n PowderDay
+Resolved server.kuykendall.edu -> 192.168.20.100
+Connected to 192.168.20.100:8080
+
+Connected as PowderDay. Waiting for opponent to drop in...
+Waiting for Player 2... (type q to quit)
+
+   ... round 1 (9 moves, PowderDay wins 1-0) ...
+
+----------------------------------------
+  SCORE  PowderDay: 1  |  BassDrop: 0
+----------------------------------------
+
+========================================
+  ROUND 2: PowderDay vs BassDrop
+  You are PLAYER_1 (R). PLAYER_1 goes first.
+========================================
+    0 1 2 3 4 5 6
+  +---------------+
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  +---------------+
+>>> Your Turn! Choose a column (0-6), or q to quit: ^C
+Connection dropped. Run the client again with the same name within 60 seconds to rejoin.
+Goodbye!
+pk-Client1:~/ConnectFour$ python3 client.py -i server.kuykendall.edu -p 8080 -n PowderDay
+Resolved server.kuykendall.edu -> 192.168.20.100
+Connected to 192.168.20.100:8080
+
+========================================
+  GAME RESUMED: You rejoined (round 2, move 0)
+  You are PLAYER_1 (R) vs BassDrop
+========================================
+    0 1 2 3 4 5 6
+  +---------------+
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  +---------------+
+----------------------------------------
+  SCORE  PowderDay: 1  |  BassDrop: 0
+----------------------------------------
+>>> Your Turn! Choose a column (0-6), or q to quit: 3
+
+Move 1: You dropped R in column 3.
+    0 1 2 3 4 5 6
+  +---------------+
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . R . . . |
+  +---------------+
+Waiting for Player 2 (BassDrop)...
 ```
 
 ### Client 2 (stayed connected)
 
 ```text
-PASTE client 2 output
+pk-Client2:~/ConnectFour$ python3 client.py -i server.kuykendall.edu -p 8080 -n BassDrop
+Resolved server.kuykendall.edu -> 192.168.20.100
+Connected to 192.168.20.100:8080
+
+   ... round 1 ...
+
+  +---------------+
+Waiting for Player 1 (PowderDay)...
+2
+[server] OUT_OF_TURN: It is PLAYER_1's turn
+
+   ... rest of round 1 (PowderDay wins) ...
+
+*** PowderDay wins (WIN: four in a row). ***
+Winning cells (row,col): (2,3) (3,3) (4,3) (5,3)
+----------------------------------------
+  SCORE  BassDrop: 0  |  PowderDay: 1
+----------------------------------------
+
+========================================
+  ROUND 2: BassDrop vs PowderDay
+  You are PLAYER_2 (Y). PLAYER_1 goes first.
+========================================
+    0 1 2 3 4 5 6
+  +---------------+
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  +---------------+
+Waiting for Player 1 (PowderDay)...
+
+*** PowderDay lost their connection. Game paused, holding their spot for 60 seconds... ***
+
+========================================
+  GAME RESUMED: PowderDay rejoined (round 2, move 0)
+  You are PLAYER_2 (Y) vs PowderDay
+========================================
+    0 1 2 3 4 5 6
+  +---------------+
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  +---------------+
+----------------------------------------
+  SCORE  BassDrop: 0  |  PowderDay: 1
+----------------------------------------
+Waiting for Player 1 (PowderDay)...
+
+Move 1: PowderDay dropped R in column 3.
+    0 1 2 3 4 5 6
+  +---------------+
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . . . . . |
+  | . . . R . . . |
+  +---------------+
+>>> Your Turn! Choose a column (0-6), or q to quit: 4
 ```
 
-The server caught the `ConnectionResetError`, kept the board, scores and turn while Client 1 was gone, and sent `STATE_RESUME` when Client 1 came back. The board, score and turn after the resume match exactly what they were before the drop.
+At 19:47:18, the server caught `ConnectionResetError` from PowderDay's handler thread and marked the seat `TEMPORARILY_DISCONNECTED` (T17), holding scores `{PLAYER_1: 1, PLAYER_2: 0}` and turn `PLAYER_1`. Client 2 was told right away. PowderDay reran the client 10.1 s later, and the new connection (Handler-3) was put back into the PLAYER_1 seat (T18). Both clients got `STATE_RESUME` showing round 2, the 1-0 score and PowderDay's turn, which matches the state before the drop. Play then continued in round 2, with Handler-3 serving PowderDay's new connection.
+
+I pressed Ctrl+C right after round 2 started, so the board was still empty when the connection dropped. The same `STATE_RESUME` path restores a board that has discs on it. In my local tests (table below), a drop after 3 moves came back with the same 3 discs, the same move number and the same turn on both clients. In CML, the capture shows the `PLAYER_DISCONNECTED` (frame 172) and both `STATE_RESUME` messages (frames 181-182) crossing the impaired link.
 
 ### Other cases I tested
 
-| Test | Result |
+| Test (run locally with the same code) | Result |
 |---|---|
 | Drop and rejoin within 60 s | Same board, turn, move number and scores on both clients; game played on to a win |
 | Drop in round 2 after a win | Score from round 1 and the round number were kept |
